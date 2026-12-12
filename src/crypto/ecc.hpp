@@ -1,44 +1,70 @@
 #pragma once
-#include <vector>
-#include <cstdint>
-#include <string>
-#include "../spake2plus.hpp"
+#include <cstddef>
+#include <memory>
+#include "types.hpp"
 
 namespace spake2plus::crypto::ecc {
 
-// Generate a random scalar in [1, n-1] for the given curve
-std::vector<uint8_t> randomScalar(Curve curve);
+// Elliptic-curve group for one of the supported curves.
+//
+// Points are exchanged as SEC1 uncompressed encodings (0x04 || x || y), which is
+// the encoding RFC 9383 uses in its transcript and test vectors. Scalars are
+// fixed-width big-endian integers of scalarSize() bytes.
+//
+// The identity element is encoded as the single byte 0x00 (SEC1). It can appear
+// as an intermediate result but is never accepted from a peer (see isValidShare).
+class Group {
+public:
+    explicit Group(Curve curve);
+    ~Group();
+    Group(const Group&) = delete;
+    Group& operator=(const Group&) = delete;
 
-// scalar * G  (base point multiplication)
-std::vector<uint8_t> scalarMult(
-    const std::vector<uint8_t>& scalar,
-    Curve curve);
+    Curve curve() const { return curve_; }
 
-// scalar * point  (arbitrary point multiplication)
-std::vector<uint8_t> scalarMult(
-    const std::vector<uint8_t>& scalar,
-    const std::vector<uint8_t>& point,
-    Curve curve);
+    // Byte length of a scalar (size of the group order p)
+    size_t scalarSize() const { return scalar_size_; }
 
-// scalar * point  where point is given as compressed hex string
-std::vector<uint8_t> scalarMultPoint(
-    const std::vector<uint8_t>& scalar,
-    const char* point_hex,
-    Curve curve);
+    // Byte length of an uncompressed point
+    size_t pointSize() const { return 1 + 2 * field_size_; }
 
-// point addition: A + B
-std::vector<uint8_t> pointAdd(
-    const std::vector<uint8_t>& A,
-    const std::vector<uint8_t>& B,
-    Curve curve);
+    // Uniformly random scalar in [1, p-1]
+    Bytes randomScalar() const;
 
-// point subtraction: A - B  (i.e. A + (-B))
-std::vector<uint8_t> pointSub(
-    const std::vector<uint8_t>& A,
-    const std::vector<uint8_t>& B,
-    Curve curve);
+    // Interpret bytes as a big-endian integer and reduce it modulo the group order
+    Bytes reduceScalar(const Bytes& value) const;
 
-// Validate that a byte sequence is a valid point on the curve
-bool isValidPoint(const std::vector<uint8_t>& point, Curve curve);
+    // scalar * P  (P = curve generator)
+    Bytes mulGenerator(const Bytes& scalar) const;
+
+    // scalar * point
+    Bytes mul(const Bytes& scalar, const Bytes& point) const;
+
+    // A + B
+    Bytes add(const Bytes& a, const Bytes& b) const;
+
+    // A - B
+    Bytes sub(const Bytes& a, const Bytes& b) const;
+
+    // True if `point` is the encoding of the identity element
+    bool isIdentity(const Bytes& point) const;
+
+    // Validate a public value received from a peer: it must be an uncompressed
+    // point that lies on the curve and is not the identity. The supported curves
+    // have cofactor h = 1, so every such point is in the prime-order subgroup.
+    bool isValidShare(const Bytes& point) const;
+
+    // RFC 9383 §4 constants M and N, uncompressed
+    const Bytes& M() const { return M_; }
+    const Bytes& N() const { return N_; }
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    Curve curve_;
+    size_t scalar_size_ = 0;
+    size_t field_size_ = 0;
+    Bytes M_, N_;
+};
 
 } // namespace spake2plus::crypto::ecc

@@ -1,115 +1,103 @@
 #include "hkdf.hpp"
-#include <openssl/hmac.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 #include <stdexcept>
-#include <cstring>
 
 namespace spake2plus::crypto {
 
-std::vector<uint8_t> hmac(
-    const std::vector<uint8_t>& key,
-    const std::string& message)
-{
-    unsigned int len = 32;
-    std::vector<uint8_t> out(len);
-    if (!HMAC(EVP_sha256(),
+static const EVP_MD* evp_md(Hash hash) {
+    return (hash == Hash::SHA256) ? EVP_sha256() : EVP_sha512();
+}
+
+size_t hash_length(Hash hash) {
+    return (hash == Hash::SHA256) ? 32 : 64;
+}
+
+Bytes digest(Hash hash, const Bytes& data) {
+    Bytes out(EVP_MAX_MD_SIZE);
+    unsigned int len = 0;
+    if (EVP_Digest(data.data(), data.size(), out.data(), &len, evp_md(hash), nullptr) != 1)
+        throw std::runtime_error("Hash computation failed");
+    out.resize(len);
+    return out;
+}
+
+Bytes hmac(Hash hash, const Bytes& key, const Bytes& data) {
+    Bytes out(EVP_MAX_MD_SIZE);
+    unsigned int len = 0;
+    if (!HMAC(evp_md(hash),
               key.data(), static_cast<int>(key.size()),
-              reinterpret_cast<const uint8_t*>(message.data()), message.size(),
+              data.data(), data.size(),
               out.data(), &len))
         throw std::runtime_error("HMAC failed");
     out.resize(len);
     return out;
 }
 
-std::vector<uint8_t> hkdf_extract(
-    const std::vector<uint8_t>& salt,
-    const std::vector<uint8_t>& ikm)
-{
-    // If salt is empty, use a zero-filled string of hash length (RFC 5869 §2.2)
-    std::vector<uint8_t> effective_salt = salt.empty()
-        ? std::vector<uint8_t>(32, 0x00)
-        : salt;
-
-    unsigned int len = 32;
-    std::vector<uint8_t> prk(len);
-    if (!HMAC(EVP_sha256(),
-              effective_salt.data(), static_cast<int>(effective_salt.size()),
-              ikm.data(), ikm.size(),
-              prk.data(), &len))
-        throw std::runtime_error("HKDF-Extract: HMAC failed");
-    return prk;
+Bytes hkdf_extract(Hash hash, const Bytes& salt, const Bytes& ikm) {
+    // If salt is not provided, use a zero-filled string of HashLen (RFC 5869 §2.2)
+    const Bytes effective_salt = salt.empty() ? Bytes(hash_length(hash), 0x00) : salt;
+    return hmac(hash, effective_salt, ikm);
 }
 
-std::vector<uint8_t> hkdf_expand(
-    const std::vector<uint8_t>& prk,
-    const std::vector<uint8_t>& salt,
-    const std::string& info,
-    size_t length)
-{
-    // Extract first if salt provided
-    std::vector<uint8_t> key = salt.empty() ? prk : hkdf_extract(salt, prk);
-
-    // Expand: T(i) = HMAC(PRK, T(i-1) || info || i)
-    const size_t hash_len = 32;
+Bytes hkdf_expand(Hash hash, const Bytes& prk, const Bytes& info, size_t length) {
+    const size_t hash_len = hash_length(hash);
     if (length > 255 * hash_len)
         throw std::invalid_argument("HKDF-Expand: requested length too large");
 
-    std::vector<uint8_t> okm;
-    std::vector<uint8_t> T_prev;
+    // T(i) = HMAC(PRK, T(i-1) || info || i)
+    Bytes okm;
+    Bytes T;
     uint8_t counter = 1;
-
     while (okm.size() < length) {
-        std::vector<uint8_t> input;
-        input.insert(input.end(), T_prev.begin(), T_prev.end());
+        Bytes input;
+        input.insert(input.end(), T.begin(), T.end());
         input.insert(input.end(), info.begin(), info.end());
         input.push_back(counter++);
-
-        unsigned int len = 32;
-        std::vector<uint8_t> T(len);
-        if (!HMAC(EVP_sha256(),
-                  key.data(), static_cast<int>(key.size()),
-                  input.data(), input.size(),
-                  T.data(), &len))
-            throw std::runtime_error("HKDF-Expand: HMAC failed");
-
+        T = hmac(hash, prk, input);
         okm.insert(okm.end(), T.begin(), T.end());
-        T_prev = T;
     }
-
+    secure_wipe(T);
     okm.resize(length);
     return okm;
 }
 
-std::vector<uint8_t> buildTranscript(
-    const std::string& idProver,
-    const std::string& idVerifier,
-    const std::vector<uint8_t>& shareP,
-    const std::vector<uint8_t>& shareV,
-    const std::vector<uint8_t>& Z,
-    const std::vector<uint8_t>& V,
-    const std::vector<uint8_t>& w0)
-{
-    // RFC 9383 §3.3: each field is preceded by its 8-byte little-endian length
-    auto appendField = [](std::vector<uint8_t>& buf, const std::vector<uint8_t>& field) {
-        uint64_t len = field.size();
-        for (int i = 0; i < 8; ++i)
-            buf.push_back(static_cast<uint8_t>((len >> (8*i)) & 0xFF));
-        buf.insert(buf.end(), field.begin(), field.end());
-    };
+Bytes hkdf(Hash hash, const Bytes& salt, const Bytes& ikm,
+           const Bytes& info, size_t length) {
+    Bytes prk = hkdf_extract(hash, salt, ikm);
+    Bytes okm = hkdf_expand(hash, prk, info, length);
+    secure_wipe(prk);
+    return okm;
+}
 
-    auto toVec = [](const std::string& s) {
-        return std::vector<uint8_t>(s.begin(), s.end());
-    };
+bool constant_time_equal(const Bytes& a, const Bytes& b) {
+    if (a.size() != b.size()) return false;
+    if (a.empty()) return true;
+    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+}
 
-    std::vector<uint8_t> transcript;
-    appendField(transcript, toVec(idProver));
-    appendField(transcript, toVec(idVerifier));
-    appendField(transcript, shareP);
-    appendField(transcript, shareV);
-    appendField(transcript, Z);
-    appendField(transcript, V);
-    appendField(transcript, w0);
-    return transcript;
+Bytes random_bytes(size_t length) {
+    Bytes out(length);
+    if (length > 0 && RAND_bytes(out.data(), static_cast<int>(length)) != 1)
+        throw std::runtime_error("RAND_bytes failed");
+    return out;
+}
+
+void secure_wipe(Bytes& buf) {
+    if (!buf.empty()) OPENSSL_cleanse(buf.data(), buf.size());
+}
+
+Bytes to_bytes(const std::string& s) {
+    return Bytes(s.begin(), s.end());
+}
+
+void append_length_prefixed(Bytes& out, const Bytes& field) {
+    const uint64_t len = field.size();
+    for (int i = 0; i < 8; ++i)
+        out.push_back(static_cast<uint8_t>((len >> (8 * i)) & 0xFF));
+    out.insert(out.end(), field.begin(), field.end());
 }
 
 } // namespace spake2plus::crypto

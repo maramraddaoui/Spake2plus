@@ -1,70 +1,120 @@
-#include "../src/crypto/ec_group.h"
-#include "../src/crypto/hkdf.h"
-#include <cassert>
-#include <iostream>
+// Elliptic-curve group operations
+#include "test_framework.hpp"
+#include "crypto/ecc.hpp"
+#include <stdexcept>
 
 using namespace spake2plus;
-using namespace spake2plus::crypto;
+using spake2plus::crypto::ecc::Group;
+using test::fromHex;
 
-void test_ec_points_M_N_are_valid() {
-    std::cout << "  RFC 9383 M and N points are valid P-256 points ... ";
-    assert(ec_point_is_valid(ec_point_M()) && "M must be a valid P-256 point");
-    assert(ec_point_is_valid(ec_point_N()) && "N must be a valid P-256 point");
-    assert(ec_point_M() != ec_point_N()    && "M and N must be distinct");
-    std::cout << "PASS\n";
+static Bytes scalar(const Group& g, uint8_t value) {
+    Bytes s(g.scalarSize(), 0);
+    s.back() = value;
+    return s;
 }
 
-void test_ec_base_point_is_valid() {
-    std::cout << "  P-256 base point G is valid ... ";
-    assert(ec_point_is_valid(ec_base_point()));
-    std::cout << "PASS\n";
+static void checkGroup(Curve curve, size_t scalarSize) {
+    Group g(curve);
+    CHECK(g.scalarSize() == scalarSize);
+    CHECK(g.pointSize() == 1 + 2 * scalarSize);
+
+    // M and N are valid, distinct points
+    CHECK(g.isValidShare(g.M()));
+    CHECK(g.isValidShare(g.N()));
+    CHECK(g.M() != g.N());
+
+    // Scalar multiplication is consistent with addition: 2P + 3P = 5P
+    const Bytes P  = g.mulGenerator(scalar(g, 1));
+    const Bytes P2 = g.mulGenerator(scalar(g, 2));
+    const Bytes P3 = g.mulGenerator(scalar(g, 3));
+    const Bytes P5 = g.mulGenerator(scalar(g, 5));
+    CHECK(g.isValidShare(P));
+    CHECK_BYTES(g.add(P2, P3), P5);
+    CHECK_BYTES(g.sub(P5, P3), P2);
+    CHECK_BYTES(g.mul(scalar(g, 5), P), P5);
+    CHECK_BYTES(g.add(P, P), P2);
+
+    // A - A is the identity, which is never a valid share
+    const Bytes I = g.sub(P5, P5);
+    CHECK(g.isIdentity(I));
+    CHECK(!g.isValidShare(I));
+    CHECK_BYTES(g.add(P, I), P);
+    CHECK(g.isIdentity(g.mulGenerator(scalar(g, 0))));
 }
 
-void test_ec_scalar_multiplication_identity() {
-    std::cout << "  Scalar multiplication: 1*G = G ... ";
-    Bytes one(32, 0); one[31] = 1;
-    Bytes result = ec_point_mul(ec_base_point(), one);
-    assert(result == ec_base_point() && "1*G must equal G");
-    std::cout << "PASS\n";
+TEST_CASE(p256_group_arithmetic) { checkGroup(Curve::P256, 32); }
+TEST_CASE(p384_group_arithmetic) { checkGroup(Curve::P384, 48); }
+
+TEST_CASE(m_and_n_match_rfc9383_uncompressed) {
+    // Uncompressed forms of the RFC 9383 §4 P-256 points, as they appear in the
+    // Appendix C transcripts
+    Group g(Curve::P256);
+    CHECK_BYTES(g.M(), fromHex("04886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f"
+                               "5ff355163e43ce224e0b0e65ff02ac8e5c7be09419c785e0ca547d55a12e2d20"));
+    CHECK_BYTES(g.N(), fromHex("04d8bbd6c639c62937b04d997f38c3770719c629d7014d49a24b4f98baa1292b49"
+                               "07d60aa6bfade45008a636337f5168c64d9bd36034808cd564490b1e656edbe7"));
 }
 
-void test_random_scalars_are_unique() {
-    std::cout << "  Random scalars are unique ... ";
-    Bytes s1 = ec_random_scalar();
-    Bytes s2 = ec_random_scalar();
-    assert(s1.size() == 32 && s2.size() == 32);
-    assert(s1 != s2 && "Two random scalars should not collide");
-    std::cout << "PASS\n";
+TEST_CASE(share_validation_rejects_malformed_points) {
+    Group g(Curve::P256);
+    const Bytes P = g.mulGenerator(scalar(g, 7));
+    CHECK(g.isValidShare(P));
+
+    CHECK(!g.isValidShare({}));
+    CHECK(!g.isValidShare({0x00}));                             // identity
+    CHECK(!g.isValidShare(Bytes(P.begin(), P.end() - 1)));      // truncated
+
+    Bytes compressed(P.begin(), P.begin() + 33);                // compressed form
+    compressed[0] = static_cast<uint8_t>(0x02 | (P.back() & 1));
+    CHECK(!g.isValidShare(compressed));
+
+    Bytes offCurve = P;                                          // y changed
+    offCurve.back() ^= 0x01;
+    CHECK(!g.isValidShare(offCurve));
+
+    // A valid P-384 point is not a valid P-256 share
+    Group g384(Curve::P384);
+    CHECK(!g.isValidShare(g384.mulGenerator(scalar(g384, 7))));
 }
 
-void test_hkdf_output_length() {
-    std::cout << "  HKDF produces requested output length ... ";
-    Bytes ikm(32, 0x42);
-    for (size_t len : {16, 32, 48, 64}) {
-        Bytes out = hkdf({}, ikm, "test", len);
-        assert(out.size() == len);
+TEST_CASE(operations_reject_invalid_encodings) {
+    Group g(Curve::P256);
+    const Bytes P = g.mulGenerator(scalar(g, 1));
+    Bytes bad = P;
+    bad.back() ^= 0x01;
+    CHECK_THROWS(g.mul(scalar(g, 2), bad), std::invalid_argument);
+    CHECK_THROWS(g.add(P, bad), std::invalid_argument);
+    CHECK_THROWS(g.sub(bad, P), std::invalid_argument);
+}
+
+TEST_CASE(random_scalars_are_fixed_width_and_unique) {
+    for (Curve c : {Curve::P256, Curve::P384}) {
+        Group g(c);
+        Bytes s1 = g.randomScalar();
+        Bytes s2 = g.randomScalar();
+        CHECK(s1.size() == g.scalarSize());
+        CHECK(s2.size() == g.scalarSize());
+        CHECK(s1 != s2);
+        CHECK_BYTES(g.reduceScalar(s1), s1);   // already in [1, p-1]
     }
-    std::cout << "PASS\n";
 }
 
-void test_hkdf_different_info_produces_different_output() {
-    std::cout << "  HKDF different info strings produce different outputs ... ";
-    Bytes ikm(32, 0x01);
-    Bytes out1 = hkdf({}, ikm, "label-A", 32);
-    Bytes out2 = hkdf({}, ikm, "label-B", 32);
-    assert(out1 != out2);
-    std::cout << "PASS\n";
+TEST_CASE(reduce_scalar_reduces_mod_order) {
+    Group g(Curve::P256);
+    // P-256 group order p
+    const Bytes order = fromHex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    CHECK(g.isIdentity(g.mulGenerator(order)));
+    CHECK_BYTES(g.reduceScalar(order), Bytes(32, 0));
+
+    Bytes orderPlusOne = order;
+    orderPlusOne.back() += 1;
+    CHECK_BYTES(g.reduceScalar(orderPlusOne), scalar(g, 1));
+
+    // Wide (40-byte) inputs, as produced by the PBKDF, reduce to 32 bytes
+    Bytes wide(40, 0xff);
+    Bytes r = g.reduceScalar(wide);
+    CHECK(r.size() == 32);
+    CHECK_BYTES(g.reduceScalar(r), r);
 }
 
-int main() {
-    std::cout << "Crypto Primitive Tests\n";
-    std::cout << "======================\n";
-    test_ec_points_M_N_are_valid();
-    test_ec_base_point_is_valid();
-    test_ec_scalar_multiplication_identity();
-    test_random_scalars_are_unique();
-    test_hkdf_output_length();
-    test_hkdf_different_info_produces_different_output();
-    std::cout << "\nAll crypto tests passed\n";
-    return 0;
-}
+TEST_MAIN("Elliptic-curve tests")
