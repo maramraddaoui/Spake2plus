@@ -1,36 +1,44 @@
 #pragma once
-#include <vector>
 #include <string>
-#include <cstdint>
+#include <cstddef>
+#include "types.hpp"
 
 namespace spake2plus::crypto {
 
-// HKDF-Extract: PRK = HMAC-Hash(salt, IKM)
-std::vector<uint8_t> hkdf_extract(
-    const std::vector<uint8_t>& salt,
-    const std::vector<uint8_t>& ikm);
+// Output length of the hash function in bytes (32 for SHA-256, 64 for SHA-512)
+size_t hash_length(Hash hash);
 
-// HKDF-Expand: OKM = T(1) || T(2) || ... up to length bytes
-std::vector<uint8_t> hkdf_expand(
-    const std::vector<uint8_t>& prk,
-    const std::vector<uint8_t>& salt,
-    const std::string& info,
-    size_t length);
+// Hash(data)
+Bytes digest(Hash hash, const Bytes& data);
 
-// HMAC-SHA256
-std::vector<uint8_t> hmac(
-    const std::vector<uint8_t>& key,
-    const std::string& message);
+// HMAC-Hash(key, data)
+Bytes hmac(Hash hash, const Bytes& key, const Bytes& data);
 
-// Build SPAKE2+ transcript (RFC 9383 §3.3)
-// All fields are length-prefixed with a 2-byte big-endian length
-std::vector<uint8_t> buildTranscript(
-    const std::string& idProver,
-    const std::string& idVerifier,
-    const std::vector<uint8_t>& shareP,
-    const std::vector<uint8_t>& shareV,
-    const std::vector<uint8_t>& Z,
-    const std::vector<uint8_t>& V,
-    const std::vector<uint8_t>& w0);
+// HKDF-Extract (RFC 5869 §2.2): PRK = HMAC-Hash(salt, IKM)
+// An empty salt is replaced by HashLen zero bytes, as the RFC requires.
+Bytes hkdf_extract(Hash hash, const Bytes& salt, const Bytes& ikm);
+
+// HKDF-Expand (RFC 5869 §2.3): OKM = first `length` bytes of T(1) || T(2) || ...
+Bytes hkdf_expand(Hash hash, const Bytes& prk, const Bytes& info, size_t length);
+
+// Full HKDF: Expand(Extract(salt, IKM), info, length)
+Bytes hkdf(Hash hash, const Bytes& salt, const Bytes& ikm,
+           const Bytes& info, size_t length);
+
+// Constant-time equality of two byte strings (length is not secret)
+bool constant_time_equal(const Bytes& a, const Bytes& b);
+
+// Cryptographically secure random bytes (OpenSSL RAND_bytes)
+Bytes random_bytes(size_t length);
+
+// Overwrite a buffer with zeros in a way the optimizer cannot remove
+void secure_wipe(Bytes& buf);
+
+// Convert a string to its raw bytes
+Bytes to_bytes(const std::string& s);
+
+// Append len(field) || field, where len is an 8-byte little-endian length
+// (RFC 9383 §3 notation). Used for both the PBKDF input and the transcript.
+void append_length_prefixed(Bytes& out, const Bytes& field);
 
 } // namespace spake2plus::crypto

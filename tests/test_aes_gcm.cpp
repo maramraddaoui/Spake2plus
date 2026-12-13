@@ -1,72 +1,89 @@
+// AES-256-GCM — known-answer test and tamper detection
+#include "test_framework.hpp"
 #include "crypto/aes_gcm.hpp"
-#include <cassert>
-#include <iostream>
+#include "crypto/hkdf.hpp"
 #include <stdexcept>
-#include <string>
 
-// NIST CAVS AES-256-GCM test vector (keylen=256, IVlen=96, PTlen=128, AADlen=128, Taglen=128)
+using namespace spake2plus;
+using namespace spake2plus::crypto;
+using test::fromHex;
 
-static std::vector<uint8_t> fromHex(const std::string& hex) {
-    std::vector<uint8_t> out;
-    for (size_t i = 0; i + 1 < hex.size(); i += 2)
-        out.push_back(static_cast<uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
-    return out;
+// McGrew & Viega, "The Galois/Counter Mode of Operation (GCM)", Test Case 16
+// (256-bit key, 96-bit IV, 60-byte plaintext, 20-byte AAD)
+static const Bytes kKey   = fromHex("feffe9928665731c6d6a8f9467308308"
+                                    "feffe9928665731c6d6a8f9467308308");
+static const Bytes kNonce = fromHex("cafebabefacedbaddecaf888");
+static const Bytes kPlain = fromHex("d9313225f88406e5a55909c5aff5269a"
+                                    "86a7a9531534f7da2e4c303d8a318a72"
+                                    "1c3c0c95956809532fcf0e2449a6b525"
+                                    "b16aedf5aa0de657ba637b39");
+static const Bytes kAad   = fromHex("feedfacedeadbeeffeedfacedeadbeef"
+                                    "abaddad2");
+
+TEST_CASE(gcm_known_answer_test_case_16) {
+    auto result = aes_gcm_encrypt(kKey, kNonce, kPlain, kAad);
+    CHECK_BYTES(result.ciphertext,
+                fromHex("522dc1f099567d07f47f37a32a84427d"
+                        "643a8cdcbfe5c0c97598a2bd2555d1aa"
+                        "8cb08e48590dbb3da7b08b1056828838"
+                        "c5f61e6393ba7a0abcc9f662"));
+    CHECK_BYTES(result.tag, fromHex("76fc6ece0f4e1768cddf8853bb2d551b"));
+    CHECK_BYTES(aes_gcm_decrypt(kKey, kNonce, result.ciphertext, result.tag, kAad), kPlain);
 }
 
-void test_encrypt_decrypt_roundtrip() {
-    std::vector<uint8_t> key(32, 0x42);
-    std::vector<uint8_t> nonce(12, 0x00);
-    std::vector<uint8_t> plaintext = {0x48,0x65,0x6c,0x6c,0x6f,0x20,0x57,0x6f,0x72,0x6c,0x64,0x21};
-    std::vector<uint8_t> aad = {0xDE, 0xAD, 0xBE, 0xEF};
-
-    auto [ct, tag] = spake2plus::crypto::aes_gcm_encrypt(key, nonce, plaintext, aad);
-    auto recovered = spake2plus::crypto::aes_gcm_decrypt(key, nonce, ct, tag, aad);
-
-    assert(recovered == plaintext && "Decrypted plaintext must match original");
-    std::cout << "  ✓ AES-GCM encrypt/decrypt roundtrip\n";
+TEST_CASE(gcm_roundtrip_without_aad) {
+    Bytes key(32, 0x42), nonce(12, 0x00);
+    Bytes plaintext = to_bytes("Hello World!");
+    auto result = aes_gcm_encrypt(key, nonce, plaintext);
+    CHECK(result.ciphertext.size() == plaintext.size());
+    CHECK(result.tag.size() == 16);
+    CHECK_BYTES(aes_gcm_decrypt(key, nonce, result.ciphertext, result.tag), plaintext);
 }
 
-void test_tampered_ciphertext_rejected() {
-    std::vector<uint8_t> key(32, 0x11);
-    std::vector<uint8_t> nonce(12, 0x22);
-    std::vector<uint8_t> plaintext(16, 0x33);
-
-    auto [ct, tag] = spake2plus::crypto::aes_gcm_encrypt(key, nonce, plaintext);
-    ct[0] ^= 0xFF; // flip a bit
-
-    try {
-        spake2plus::crypto::aes_gcm_decrypt(key, nonce, ct, tag);
-        assert(false && "Should have thrown on tampered ciphertext");
-    } catch (const std::runtime_error&) {
-        std::cout << "  ✓ Tampered ciphertext correctly rejected\n";
-    }
+TEST_CASE(gcm_empty_plaintext) {
+    auto result = aes_gcm_encrypt(kKey, kNonce, {}, kAad);
+    CHECK(result.ciphertext.empty());
+    CHECK(aes_gcm_decrypt(kKey, kNonce, {}, result.tag, kAad).empty());
 }
 
-void test_tampered_tag_rejected() {
-    std::vector<uint8_t> key(32, 0x44);
-    std::vector<uint8_t> nonce(12, 0x55);
-    std::vector<uint8_t> plaintext(16, 0x66);
-
-    auto [ct, tag] = spake2plus::crypto::aes_gcm_encrypt(key, nonce, plaintext);
-    tag[0] ^= 0xFF;
-
-    try {
-        spake2plus::crypto::aes_gcm_decrypt(key, nonce, ct, tag);
-        assert(false && "Should have thrown on tampered tag");
-    } catch (const std::runtime_error&) {
-        std::cout << "  ✓ Tampered authentication tag correctly rejected\n";
-    }
+TEST_CASE(gcm_tampered_ciphertext_rejected) {
+    auto result = aes_gcm_encrypt(kKey, kNonce, kPlain, kAad);
+    result.ciphertext[0] ^= 0x01;
+    CHECK_THROWS(aes_gcm_decrypt(kKey, kNonce, result.ciphertext, result.tag, kAad),
+                 std::runtime_error);
 }
 
-//int main() {
-//    std::cout << "\nAES-GCM unit tests\n";
-//    std::cout << std::string(40, '-') << "\n";
-//    test_encrypt_decrypt_roundtrip();
-//    test_tampered_ciphertext_rejected();
-//    test_tampered_tag_rejected();
-//    std::cout << std::string(40, '-') << "\n";
-//    std::cout << "All AES-GCM tests passed ✓\n\n";
-//    return 0;
-//}
+TEST_CASE(gcm_tampered_tag_rejected) {
+    auto result = aes_gcm_encrypt(kKey, kNonce, kPlain, kAad);
+    result.tag[15] ^= 0x80;
+    CHECK_THROWS(aes_gcm_decrypt(kKey, kNonce, result.ciphertext, result.tag, kAad),
+                 std::runtime_error);
+}
 
+TEST_CASE(gcm_tampered_aad_rejected) {
+    auto result = aes_gcm_encrypt(kKey, kNonce, kPlain, kAad);
+    Bytes aad = kAad;
+    aad.back() ^= 0x01;
+    CHECK_THROWS(aes_gcm_decrypt(kKey, kNonce, result.ciphertext, result.tag, aad),
+                 std::runtime_error);
+}
 
+TEST_CASE(gcm_wrong_nonce_or_key_rejected) {
+    auto result = aes_gcm_encrypt(kKey, kNonce, kPlain, kAad);
+    Bytes nonce = kNonce;
+    nonce[0] ^= 0x01;
+    CHECK_THROWS(aes_gcm_decrypt(kKey, nonce, result.ciphertext, result.tag, kAad),
+                 std::runtime_error);
+    Bytes key = kKey;
+    key[0] ^= 0x01;
+    CHECK_THROWS(aes_gcm_decrypt(key, kNonce, result.ciphertext, result.tag, kAad),
+                 std::runtime_error);
+}
+
+TEST_CASE(gcm_invalid_parameters_rejected) {
+    CHECK_THROWS(aes_gcm_encrypt(Bytes(16, 0), kNonce, kPlain), std::invalid_argument);
+    CHECK_THROWS(aes_gcm_encrypt(kKey, Bytes(8, 0), kPlain), std::invalid_argument);
+    CHECK_THROWS(aes_gcm_decrypt(kKey, kNonce, kPlain, Bytes(8, 0)), std::invalid_argument);
+}
+
+TEST_MAIN("AES-256-GCM tests")

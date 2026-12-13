@@ -1,73 +1,104 @@
 #include "aes_gcm.hpp"
 #include <openssl/evp.h>
+#include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace spake2plus::crypto {
 
-AesGcmResult aes_gcm_encrypt(
-    const std::vector<uint8_t>& key,
-    const std::vector<uint8_t>& nonce,
-    const std::vector<uint8_t>& plaintext,
-    const std::vector<uint8_t>& aad)
-{
-    if (key.size() != 32) throw std::invalid_argument("AES-GCM key must be 32 bytes");
-    if (nonce.size() != 12) throw std::invalid_argument("AES-GCM nonce must be 12 bytes");
+struct CipherCtxDeleter {
+    void operator()(EVP_CIPHER_CTX* c) const { EVP_CIPHER_CTX_free(c); }
+};
+using CipherCtxPtr = std::unique_ptr<EVP_CIPHER_CTX, CipherCtxDeleter>;
 
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-    EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr);
-    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr);
-    EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(), nonce.data());
+static void check(int ok, const char* what) {
+    if (ok != 1) throw std::runtime_error(std::string("AES-GCM: ") + what + " failed");
+}
+
+static void checkParams(const Bytes& key, const Bytes& nonce) {
+    if (key.size() != 32)   throw std::invalid_argument("AES-GCM key must be 32 bytes");
+    if (nonce.size() != 12) throw std::invalid_argument("AES-GCM nonce must be 12 bytes");
+}
+
+static CipherCtxPtr newCtx() {
+    CipherCtxPtr ctx(EVP_CIPHER_CTX_new());
+    if (!ctx) throw std::runtime_error("AES-GCM: EVP_CIPHER_CTX_new failed");
+    return ctx;
+}
+
+AesGcmResult aes_gcm_encrypt(
+    const Bytes& key,
+    const Bytes& nonce,
+    const Bytes& plaintext,
+    const Bytes& aad)
+{
+    checkParams(key, nonce);
+    auto ctx = newCtx();
+
+    check(EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr), "init");
+    check(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr), "set IV length");
+    check(EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()), "set key");
 
     int len = 0;
     if (!aad.empty())
-        EVP_EncryptUpdate(ctx, nullptr, &len, aad.data(), static_cast<int>(aad.size()));
+        check(EVP_EncryptUpdate(ctx.get(), nullptr, &len, aad.data(),
+                                static_cast<int>(aad.size())), "aad");
 
     AesGcmResult result;
     result.ciphertext.resize(plaintext.size());
-    EVP_EncryptUpdate(ctx, result.ciphertext.data(), &len,
-                      plaintext.data(), static_cast<int>(plaintext.size()));
+    int total = 0;
+    if (!plaintext.empty()) {
+        check(EVP_EncryptUpdate(ctx.get(), result.ciphertext.data(), &len,
+                                plaintext.data(), static_cast<int>(plaintext.size())), "encrypt");
+        total = len;
+    }
 
-    EVP_EncryptFinal_ex(ctx, result.ciphertext.data() + len, &len);
+    uint8_t final_block[16];
+    check(EVP_EncryptFinal_ex(ctx.get(), final_block, &len), "final");  // GCM emits no bytes here
+    total += len;
+    result.ciphertext.resize(static_cast<size_t>(total));
 
     result.tag.resize(16);
-    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, result.tag.data());
-    EVP_CIPHER_CTX_free(ctx);
+    check(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, 16, result.tag.data()), "get tag");
     return result;
 }
 
-std::vector<uint8_t> aes_gcm_decrypt(
-    const std::vector<uint8_t>& key,
-    const std::vector<uint8_t>& nonce,
-    const std::vector<uint8_t>& ciphertext,
-    const std::vector<uint8_t>& tag,
-    const std::vector<uint8_t>& aad)
+Bytes aes_gcm_decrypt(
+    const Bytes& key,
+    const Bytes& nonce,
+    const Bytes& ciphertext,
+    const Bytes& tag,
+    const Bytes& aad)
 {
-    if (key.size() != 32)  throw std::invalid_argument("AES-GCM key must be 32 bytes");
-    if (nonce.size() != 12) throw std::invalid_argument("AES-GCM nonce must be 12 bytes");
-    if (tag.size() != 16)   throw std::invalid_argument("AES-GCM tag must be 16 bytes");
+    checkParams(key, nonce);
+    if (tag.size() != 16) throw std::invalid_argument("AES-GCM tag must be 16 bytes");
+    auto ctx = newCtx();
 
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-    EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr);
-    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr);
-    EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(), nonce.data());
+    check(EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr), "init");
+    check(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr), "set IV length");
+    check(EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()), "set key");
 
     int len = 0;
     if (!aad.empty())
-        EVP_DecryptUpdate(ctx, nullptr, &len, aad.data(), static_cast<int>(aad.size()));
+        check(EVP_DecryptUpdate(ctx.get(), nullptr, &len, aad.data(),
+                                static_cast<int>(aad.size())), "aad");
 
-    std::vector<uint8_t> plaintext(ciphertext.size());
-    EVP_DecryptUpdate(ctx, plaintext.data(), &len,
-                      ciphertext.data(), static_cast<int>(ciphertext.size()));
+    Bytes plaintext(ciphertext.size());
+    int total = 0;
+    if (!ciphertext.empty()) {
+        check(EVP_DecryptUpdate(ctx.get(), plaintext.data(), &len,
+                                ciphertext.data(), static_cast<int>(ciphertext.size())), "decrypt");
+        total = len;
+    }
 
-    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16,
-                        const_cast<uint8_t*>(tag.data()));
+    check(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16,
+                              const_cast<uint8_t*>(tag.data())), "set tag");
 
-    int ret = EVP_DecryptFinal_ex(ctx, plaintext.data() + len, &len);
-    EVP_CIPHER_CTX_free(ctx);
-
-    if (ret <= 0)
-        throw std::runtime_error("AES-GCM authentication failed — ciphertext tampered");
-
+    uint8_t final_block[16];
+    if (EVP_DecryptFinal_ex(ctx.get(), final_block, &len) <= 0)
+        throw std::runtime_error("AES-GCM authentication failed — data was tampered");
+    total += len;
+    plaintext.resize(static_cast<size_t>(total));
     return plaintext;
 }
 

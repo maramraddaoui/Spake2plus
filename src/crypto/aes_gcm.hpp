@@ -1,30 +1,30 @@
 #pragma once
-#include <vector>
-#include <cstdint>
+#include "types.hpp"
 
 namespace spake2plus::crypto {
 
 struct AesGcmResult {
-    std::vector<uint8_t> ciphertext;
-    std::vector<uint8_t> tag;       // 16 bytes always
+    Bytes ciphertext;
+    Bytes tag;       // 16 bytes always
 };
 
 // AES-256-GCM encrypt
 // key must be 32 bytes, nonce must be 12 bytes
 // aad (additional authenticated data) may be empty
+// A nonce must never be reused with the same key.
 AesGcmResult aes_gcm_encrypt(
-    const std::vector<uint8_t>& key,
-    const std::vector<uint8_t>& nonce,
-    const std::vector<uint8_t>& plaintext,
-    const std::vector<uint8_t>& aad = {});
+    const Bytes& key,
+    const Bytes& nonce,
+    const Bytes& plaintext,
+    const Bytes& aad = {});
 
-// AES-256-GCM decrypt — returns plaintext or throws on auth failure
-// Never ignore the return value: an exception means the ciphertext was tampered
-std::vector<uint8_t> aes_gcm_decrypt(
-    const std::vector<uint8_t>& key,
-    const std::vector<uint8_t>& nonce,
-    const std::vector<uint8_t>& ciphertext,
-    const std::vector<uint8_t>& tag,
-    const std::vector<uint8_t>& aad = {});
+// AES-256-GCM decrypt — returns plaintext or throws std::runtime_error on
+// authentication failure (tampered ciphertext, tag, nonce or aad)
+Bytes aes_gcm_decrypt(
+    const Bytes& key,
+    const Bytes& nonce,
+    const Bytes& ciphertext,
+    const Bytes& tag,
+    const Bytes& aad = {});
 
 } // namespace spake2plus::crypto

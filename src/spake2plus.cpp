@@ -1,239 +1,356 @@
 #include "spake2plus.hpp"
+#include "spake2plus_detail.hpp"
 #include "crypto/ecc.hpp"
 #include "crypto/hkdf.hpp"
-#include "crypto/aes_gcm.hpp"
+#include "crypto/scrypt.hpp"
 
-#include <openssl/ec.h>
-#include <openssl/bn.h>
-#include <openssl/rand.h>
 #include <stdexcept>
-#include <cassert>
 
 namespace spake2plus {
 
-// ── Constants from RFC 9383 Section 4 ─────────────────────────────────────
-//
-// M and N are fixed generator points defined per curve in the RFC.
-// They are "nothing-up-my-sleeve" points derived from a hash — their discrete
-// log relative to the curve generator G is unknown, which is essential for
-// the security proof.
-//
-// For P-256 (secp256r1), the compressed points are defined in RFC 9383 §D.1
-// These are used directly — never substitute your own points here.
+using crypto::ecc::Group;
 
-static const char* M_P256_HEX =
-    "02886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f";
-static const char* N_P256_HEX =
-    "03d8bbd6c639c62937b04d997f38c3770719c629d7014d49a24b4f98baa1292b49";
+// Scalars supplied by the caller (w0, w1) must be fixed-width and already
+// reduced mod p, so that their transcript encoding is canonical.
+static void checkScalar(const Group& group, const Bytes& s, const char* name) {
+    if (s.size() != group.scalarSize() || group.reduceScalar(s) != s)
+        throw std::invalid_argument(std::string(name) + " is not a valid scalar for this curve");
+}
+
+// ── RFC 9383 Appendix A building blocks ───────────────────────────────────
+
+namespace detail {
+
+Bytes computeShareP(const Group& group, const Bytes& w0, const Bytes& x) {
+    // X = x*P + w0*M
+    // The ephemeral DH share x*P is blinded by the password-derived offset
+    // w0*M. An observer cannot distinguish X from a random point without w0.
+    return group.add(group.mulGenerator(x), group.mul(w0, group.M()));
+}
+
+Bytes computeShareV(const Group& group, const Bytes& w0, const Bytes& y) {
+    // Y = y*P + w0*N
+    return group.add(group.mulGenerator(y), group.mul(w0, group.N()));
+}
+
+SharedValues proverFinish(const Group& group, const Bytes& w0, const Bytes& w1,
+                          const Bytes& x, const Bytes& Y) {
+    if (!group.isValidShare(Y))
+        throw std::invalid_argument("Invalid verifier share");
+
+    // Unblind the verifier share: Y - w0*N = y*P
+    // (the cofactor h is 1 for all supported curves)
+    const Bytes yP = group.sub(Y, group.mul(w0, group.N()));
+
+    // Y = w0*N unblinds to the identity, making Z and V the identity too. The
+    // transcript would then depend on w0 alone, so a peer that knows w0 but not
+    // L could pass key confirmation. RFC 9383 does not ask for this check (it
+    // allows y = 0); an honest verifier trips it with probability 1/p.
+    if (group.isIdentity(yP))
+        throw std::invalid_argument("Invalid verifier share");
+
+    return { group.mul(x, yP),      // Z = x*y*P
+             group.mul(w1, yP) };   // V = w1*y*P
+}
+
+SharedValues verifierFinish(const Group& group, const Bytes& w0, const Bytes& L,
+                            const Bytes& y, const Bytes& X) {
+    if (!group.isValidShare(X))
+        throw std::invalid_argument("Invalid prover share");
+
+    // Unblind the prover share: X - w0*M = x*P
+    const Bytes xP = group.sub(X, group.mul(w0, group.M()));
+
+    // X = w0*M unblinds to the identity (x = 0), so Z would be the identity and
+    // the session would rest on V alone. Rejected like its proverFinish mirror.
+    if (group.isIdentity(xP))
+        throw std::invalid_argument("Invalid prover share");
+
+    return { group.mul(y, xP),      // Z = y*x*P
+             group.mul(y, L) };     // V = y*w1*P
+}
+
+Bytes computeTranscript(const Context& ctx, const Group& group,
+                        const Bytes& shareP, const Bytes& shareV,
+                        const Bytes& Z, const Bytes& V, const Bytes& w0) {
+    using crypto::append_length_prefixed;
+    using crypto::to_bytes;
+
+    Bytes TT;
+    append_length_prefixed(TT, to_bytes(ctx.context));
+    append_length_prefixed(TT, to_bytes(ctx.idProver));
+    append_length_prefixed(TT, to_bytes(ctx.idVerifier));
+    append_length_prefixed(TT, group.M());
+    append_length_prefixed(TT, group.N());
+    append_length_prefixed(TT, shareP);
+    append_length_prefixed(TT, shareV);
+    append_length_prefixed(TT, Z);
+    append_length_prefixed(TT, V);
+    append_length_prefixed(TT, w0);
+    return TT;
+}
+
+KeySchedule computeKeySchedule(Hash hash, const Bytes& TT) {
+    const size_t hash_len = crypto::hash_length(hash);
+
+    KeySchedule ks;
+    ks.K_main = crypto::digest(hash, TT);
+
+    Bytes confirmation = crypto::hkdf(hash, {}, ks.K_main,
+                                      crypto::to_bytes("ConfirmationKeys"), 2 * hash_len);
+    ks.K_confirmP.assign(confirmation.begin(), confirmation.begin() + hash_len);
+    ks.K_confirmV.assign(confirmation.begin() + hash_len, confirmation.end());
+    crypto::secure_wipe(confirmation);
+
+    ks.K_shared = crypto::hkdf(hash, {}, ks.K_main, crypto::to_bytes("SharedKey"), hash_len);
+    return ks;
+}
+
+Bytes computeConfirmation(Hash hash, const Bytes& key, const Bytes& share) {
+    return crypto::hmac(hash, key, share);
+}
+
+static void wipe(KeySchedule& ks) {
+    crypto::secure_wipe(ks.K_main);
+    crypto::secure_wipe(ks.K_confirmP);
+    crypto::secure_wipe(ks.K_confirmV);
+    crypto::secure_wipe(ks.K_shared);
+}
+
+} // namespace detail
 
 // ── Password processing (RFC 9383 §3.2) ───────────────────────────────────
-//
-// w0 and w1 are derived from the password using PBKDF2 or a similar KDF.
-// The RFC specifies using HKDF in "expand" mode after an initial password
-// hashing step. w0 is shared between prover and verifier; w1 is prover-only.
-// The verifier stores L = w1 * G instead of w1 directly.
 
-static std::vector<uint8_t> deriveScalar(
-    const std::vector<uint8_t>& ikm,
-    const std::string& info,
-    size_t len)
+ProverSecrets deriveProverSecrets(
+    const std::string& password,
+    const std::string& idProver,
+    const std::string& idVerifier,
+    Curve curve,
+    const PbkdfParams& params)
 {
-    // HKDF-Expand with empty salt (RFC 9383 §3.2)
-    return crypto::hkdf_expand(ikm, {}, info, len);
+    Group group(curve);
+
+    // Length-prefixing every field makes the encoding unambiguous:
+    // ("ab", "c") and ("a", "bc") produce different inputs.
+    Bytes input;
+    crypto::append_length_prefixed(input, crypto::to_bytes(password));
+    crypto::append_length_prefixed(input, crypto::to_bytes(idProver));
+    crypto::append_length_prefixed(input, crypto::to_bytes(idVerifier));
+
+    // Each half is ceil(log2(p)) + 64 bits so the reduction mod p has
+    // negligible bias (80 bytes in total for P-256)
+    const size_t half = group.scalarSize() + 8;
+    Bytes out = crypto::scrypt(input, params.salt, params.N, params.r, params.p, 2 * half);
+    crypto::secure_wipe(input);
+
+    ProverSecrets secrets;
+    secrets.w0 = group.reduceScalar(Bytes(out.begin(), out.begin() + half));
+    secrets.w1 = group.reduceScalar(Bytes(out.begin() + half, out.end()));
+    crypto::secure_wipe(out);
+    return secrets;
 }
 
-// ── Prover implementation ──────────────────────────────────────────────────
+VerifierRecord computeVerifierRecord(const ProverSecrets& secrets, Curve curve) {
+    Group group(curve);
+    checkScalar(group, secrets.w0, "w0");
+    checkScalar(group, secrets.w1, "w1");
 
-struct Prover::Impl {
-    Context ctx;
-    std::vector<uint8_t> w0, w1;
-    std::vector<uint8_t> shareP;       // pA = x*G + w0*M
-    std::vector<uint8_t> sharedKey;
-    std::vector<uint8_t> confirmP;
-    std::vector<uint8_t> ephemeralScalar; // x — random per session
-    std::string aad;
-    bool initialized = false;
-    bool shareGenerated = false;
-};
-
-Prover::Prover(const Context& ctx) : impl_(std::make_unique<Impl>()) {
-    impl_->ctx = ctx;
+    // L = w1*P — the verifier stores the point, never the scalar w1
+    VerifierRecord rec;
+    rec.w0 = secrets.w0;
+    rec.L  = group.mulGenerator(secrets.w1);
+    return rec;
 }
-
-Prover::~Prover() = default;
-
-void Prover::init(const std::string& password, const std::string& aad) {
-    impl_->aad = aad;
-
-    // Derive w0 and w1 from password || idProver || idVerifier
-    // The concatenation provides domain separation between roles
-    std::string ikm_str = password + impl_->ctx.idProver + impl_->ctx.idVerifier;
-    std::vector<uint8_t> ikm(ikm_str.begin(), ikm_str.end());
-
-    size_t scalar_len = (impl_->ctx.curve == Curve::P256) ? 32 : 48;
-    impl_->w0 = deriveScalar(ikm, "SPAKE2+-P256-SHA256-HKDF-HMAC w0", scalar_len);
-    impl_->w1 = deriveScalar(ikm, "SPAKE2+-P256-SHA256-HKDF-HMAC w1", scalar_len);
-    impl_->initialized = true;
-}
-
-std::vector<uint8_t> Prover::generateShare() {
-    if (!impl_->initialized)
-        throw std::runtime_error("Prover::init() must be called first");
-
-    // Generate random ephemeral scalar x in [1, n-1]
-    impl_->ephemeralScalar = crypto::ecc::randomScalar(impl_->ctx.curve);
-
-    // pA = x*G + w0*M
-    // This is the core SPAKE2+ blinding: the ephemeral DH share x*G is
-    // blinded by the password-derived offset w0*M. An observer cannot
-    // distinguish pA from a random point without knowing w0.
-    auto xG = crypto::ecc::scalarMult(impl_->ephemeralScalar, impl_->ctx.curve);
-    auto w0M = crypto::ecc::scalarMultPoint(impl_->w0, M_P256_HEX, impl_->ctx.curve);
-    impl_->shareP = crypto::ecc::pointAdd(xG, w0M, impl_->ctx.curve);
-
-    impl_->shareGenerated = true;
-    return impl_->shareP;
-}
-
-bool Prover::processShare(
-    const std::vector<uint8_t>& pB,
-    const std::vector<uint8_t>& confirmV)
-{
-    if (!impl_->shareGenerated)
-        throw std::runtime_error("generateShare() must be called first");
-
-    // Unblind verifier share: remove w0*N offset to get y*G
-    // Z = x * (pB - w0*N)  which equals  x*y*G
-    auto w0N = crypto::ecc::scalarMultPoint(impl_->w0, N_P256_HEX, impl_->ctx.curve);
-    auto yG  = crypto::ecc::pointSub(pB, w0N, impl_->ctx.curve);
-    auto Z   = crypto::ecc::scalarMult(impl_->ephemeralScalar, yG, impl_->ctx.curve);
-
-    // V = w1 * yG  — used in key confirmation MAC
-    auto V = crypto::ecc::scalarMult(impl_->w1, yG, impl_->ctx.curve);
-
-    // Derive shared keys via HKDF over transcript
-    // Transcript = len(idP)||idP||len(idV)||idV||pA||pB||Z||V||w0
-    // (RFC 9383 §3.3 — all values length-prefixed)
-    auto transcript = crypto::buildTranscript(
-        impl_->ctx.idProver, impl_->ctx.idVerifier,
-        impl_->shareP, pB, Z, V, impl_->w0);
-
-    auto keys = crypto::hkdf_expand(transcript, {}, "SPAKE2+ keys", 64);
-    auto Ke   = std::vector<uint8_t>(keys.begin(),      keys.begin() + 32);
-    auto Ka   = std::vector<uint8_t>(keys.begin() + 32, keys.end());
-
-    impl_->sharedKey = Ke;
-
-    // Verify confirmV = MAC(Ka, "ConfirmV" || transcript)
-    auto expectedV = crypto::hmac(Ka, "ConfirmV" + std::string(transcript.begin(), transcript.end()));
-    if (expectedV != std::vector<uint8_t>(confirmV.begin(), confirmV.end()))
-        return false;
-
-    // Compute confirmP = MAC(Ka, "ConfirmP" || transcript)
-    auto confirmPBytes = crypto::hmac(Ka, "ConfirmP" + std::string(transcript.begin(), transcript.end()));
-    impl_->confirmP = confirmPBytes;
-
-    return true;
-}
-
-std::vector<uint8_t> Prover::getConfirmation() const { return impl_->confirmP; }
-std::vector<uint8_t> Prover::getSharedKey()    const { return impl_->sharedKey; }
-
-// ── Verifier implementation ──────────────────────────────────────────────────
-
-struct Verifier::Impl {
-    Context ctx;
-    std::vector<uint8_t> w0, L;
-    std::vector<uint8_t> shareV;           // pB = y*G + w0*N
-    std::vector<uint8_t> sharedKey;
-    std::vector<uint8_t> confirmV;
-    std::vector<uint8_t> ephemeralScalar;  // y
-    std::vector<uint8_t> proverShare;      // pA
-    std::vector<uint8_t> Ka;              // confirmation key, stored for verify
-    std::vector<uint8_t> transcript;      // stored for confirmation verification
-    std::string aad;
-    bool initialized = false;
-    bool shareProcessed = false;
-};
-
-Verifier::Verifier(const Context& ctx) : impl_(std::make_unique<Impl>()) {
-    impl_->ctx = ctx;
-}
-
-Verifier::~Verifier() = default;
-
-void Verifier::init(const VerifierRecord& record, const std::string& aad) {
-    impl_->aad = aad;
-    impl_->w0 = record.w0;
-    impl_->L = record.L;
-    impl_->initialized = true;
-}
-
-std::vector<uint8_t> Verifier::processShare(const std::vector<uint8_t>& pA) {
-    if (!impl_->initialized)
-        throw std::runtime_error("Verifier::init() must be called first");
-    impl_->proverShare = pA;
-    impl_->ephemeralScalar = crypto::ecc::randomScalar(impl_->ctx.curve);
-    auto yG = crypto::ecc::scalarMult(impl_->ephemeralScalar, impl_->ctx.curve);
-    auto w0N = crypto::ecc::scalarMultPoint(impl_->w0, N_P256_HEX, impl_->ctx.curve);
-    impl_->shareV = crypto::ecc::pointAdd(yG, w0N, impl_->ctx.curve);
-
-    // Compute Z = y * (pA - w0*M)
-    auto w0M = crypto::ecc::scalarMultPoint(impl_->w0, M_P256_HEX, impl_->ctx.curve);
-    auto xG  = crypto::ecc::pointSub(pA, w0M, impl_->ctx.curve);
-    auto Z   = crypto::ecc::scalarMult(impl_->ephemeralScalar, xG, impl_->ctx.curve);
-
-    // V = y * L
-    auto V = crypto::ecc::scalarMult(impl_->ephemeralScalar, impl_->L, impl_->ctx.curve);
-
-    // Build transcript and derive keys (same as prover)
-    impl_->transcript = crypto::buildTranscript(
-        impl_->ctx.idProver, impl_->ctx.idVerifier,
-        pA, impl_->shareV, Z, V, impl_->w0);
-
-    auto keys = crypto::hkdf_expand(impl_->transcript, {}, "SPAKE2+ keys", 64);
-    auto Ke   = std::vector<uint8_t>(keys.begin(),      keys.begin() + 32);
-    auto Ka   = std::vector<uint8_t>(keys.begin() + 32, keys.end());
-
-    impl_->sharedKey = Ke;
-    impl_->Ka = Ka;
-
-    // Compute confirmV now — prover needs it to verify us
-    impl_->confirmV = crypto::hmac(Ka, "ConfirmV" + std::string(impl_->transcript.begin(), impl_->transcript.end()));
-
-    impl_->shareProcessed = true;
-    return impl_->shareV;
-}
-
-bool Verifier::processConfirmation(const std::vector<uint8_t>& confirmP) {
-    if (!impl_->shareProcessed)
-        throw std::runtime_error("processShare() must be called first");
-    auto expectedP = crypto::hmac(impl_->Ka, "ConfirmP" + std::string(impl_->transcript.begin(), impl_->transcript.end()));
-    return expectedP == std::vector<uint8_t>(confirmP.begin(), confirmP.end());
-}
-
-std::vector<uint8_t> Verifier::getConfirmation() const { return impl_->confirmV; }
-std::vector<uint8_t> Verifier::getSharedKey()    const { return impl_->sharedKey; }
 
 VerifierRecord deriveVerifierRecord(
     const std::string& password,
     const std::string& idProver,
     const std::string& idVerifier,
     Curve curve,
-    Hash  hash)
+    const PbkdfParams& params)
 {
-    std::string ikm_str = password + idProver + idVerifier;
-    std::vector<uint8_t> ikm(ikm_str.begin(), ikm_str.end());
-    size_t scalar_len = (curve == Curve::P256) ? 32 : 48;
-
-    VerifierRecord rec;
-    rec.w0 = deriveScalar(ikm, "SPAKE2+-P256-SHA256-HKDF-HMAC w0", scalar_len);
-    auto w1 = deriveScalar(ikm, "SPAKE2+-P256-SHA256-HKDF-HMAC w1", scalar_len);
-
-    // L = w1 * G — verifier stores the point, never the scalar
-    // This means a verifier compromise does not leak the password directly
-    rec.L = crypto::ecc::scalarMult(w1, curve);
+    ProverSecrets secrets = deriveProverSecrets(password, idProver, idVerifier, curve, params);
+    VerifierRecord rec = computeVerifierRecord(secrets, curve);
+    crypto::secure_wipe(secrets.w1);
     return rec;
+}
+
+// ── Prover implementation ─────────────────────────────────────────────────
+
+struct Prover::Impl {
+    enum class State { Created, Initialized, ShareSent, Confirmed, Failed };
+
+    Context ctx;
+    Group   group;
+    State   state = State::Created;
+    Bytes   w0, w1;
+    Bytes   x;          // ephemeral scalar — random per session
+    Bytes   shareP;     // X = x*P + w0*M
+    Bytes   confirmP;
+    Bytes   sharedKey;
+
+    explicit Impl(const Context& c) : ctx(c), group(c.curve) {}
+    ~Impl() {
+        for (Bytes* b : {&w0, &w1, &x, &sharedKey}) crypto::secure_wipe(*b);
+    }
+};
+
+Prover::Prover(const Context& ctx) : impl_(std::make_unique<Impl>(ctx)) {}
+
+Prover::~Prover() = default;
+
+void Prover::init(const std::string& password, const PbkdfParams& params) {
+    ProverSecrets secrets = deriveProverSecrets(
+        password, impl_->ctx.idProver, impl_->ctx.idVerifier, impl_->ctx.curve, params);
+    init(secrets);
+    crypto::secure_wipe(secrets.w0);
+    crypto::secure_wipe(secrets.w1);
+}
+
+void Prover::init(const ProverSecrets& secrets) {
+    if (impl_->state != Impl::State::Created)
+        throw std::logic_error("Prover::init() may only be called once");
+    checkScalar(impl_->group, secrets.w0, "w0");
+    checkScalar(impl_->group, secrets.w1, "w1");
+    impl_->w0 = secrets.w0;
+    impl_->w1 = secrets.w1;
+    impl_->state = Impl::State::Initialized;
+}
+
+Bytes Prover::generateShare() {
+    if (impl_->state != Impl::State::Initialized)
+        throw std::logic_error("Prover::generateShare() requires init() and may only be called once");
+
+    impl_->x = impl_->group.randomScalar();
+    impl_->shareP = detail::computeShareP(impl_->group, impl_->w0, impl_->x);
+    impl_->state = Impl::State::ShareSent;
+    return impl_->shareP;
+}
+
+bool Prover::processShare(const Bytes& pB, const Bytes& confirmV) {
+    if (impl_->state != Impl::State::ShareSent)
+        throw std::logic_error("Prover::processShare() requires generateShare() and may only be called once");
+
+    // Any exit other than full success leaves the session unusable
+    impl_->state = Impl::State::Failed;
+
+    auto shared = detail::proverFinish(impl_->group, impl_->w0, impl_->w1, impl_->x, pB);
+    crypto::secure_wipe(impl_->x);
+
+    Bytes TT = detail::computeTranscript(impl_->ctx, impl_->group,
+                                         impl_->shareP, pB, shared.Z, shared.V, impl_->w0);
+    auto ks = detail::computeKeySchedule(impl_->ctx.hash, TT);
+    crypto::secure_wipe(TT);
+
+    // The verifier must prove knowledge of the shared secrets first
+    Bytes expectedV = detail::computeConfirmation(impl_->ctx.hash, ks.K_confirmV, impl_->shareP);
+    if (!crypto::constant_time_equal(expectedV, confirmV)) {
+        detail::wipe(ks);
+        return false;
+    }
+
+    impl_->confirmP  = detail::computeConfirmation(impl_->ctx.hash, ks.K_confirmP, pB);
+    impl_->sharedKey = ks.K_shared;
+    detail::wipe(ks);
+    impl_->state = Impl::State::Confirmed;
+    return true;
+}
+
+Bytes Prover::getConfirmation() const {
+    if (impl_->state != Impl::State::Confirmed)
+        throw std::logic_error("Prover confirmation is only available after a successful processShare()");
+    return impl_->confirmP;
+}
+
+Bytes Prover::getSharedKey() const {
+    if (impl_->state != Impl::State::Confirmed)
+        throw std::logic_error("Shared key is only available after the verifier has been authenticated");
+    return impl_->sharedKey;
+}
+
+// ── Verifier implementation ───────────────────────────────────────────────
+
+struct Verifier::Impl {
+    enum class State { Created, Initialized, ShareSent, Confirmed, Failed };
+
+    Context ctx;
+    Group   group;
+    State   state = State::Created;
+    Bytes   w0, L;
+    Bytes   confirmV;
+    Bytes   expectedConfirmP;
+    Bytes   sharedKey;   // only released after the prover is authenticated
+
+    explicit Impl(const Context& c) : ctx(c), group(c.curve) {}
+    ~Impl() {
+        for (Bytes* b : {&w0, &expectedConfirmP, &sharedKey}) crypto::secure_wipe(*b);
+    }
+};
+
+Verifier::Verifier(const Context& ctx) : impl_(std::make_unique<Impl>(ctx)) {}
+
+Verifier::~Verifier() = default;
+
+void Verifier::init(const VerifierRecord& record) {
+    if (impl_->state != Impl::State::Created)
+        throw std::logic_error("Verifier::init() may only be called once");
+    checkScalar(impl_->group, record.w0, "w0");
+    if (!impl_->group.isValidShare(record.L))
+        throw std::invalid_argument("L is not a valid point for this curve");
+    impl_->w0 = record.w0;
+    impl_->L  = record.L;
+    impl_->state = Impl::State::Initialized;
+}
+
+Bytes Verifier::processShare(const Bytes& pA) {
+    if (impl_->state != Impl::State::Initialized)
+        throw std::logic_error("Verifier::processShare() requires init() and may only be called once");
+
+    impl_->state = Impl::State::Failed;
+
+    Bytes y = impl_->group.randomScalar();
+    auto shared = detail::verifierFinish(impl_->group, impl_->w0, impl_->L, y, pA);
+    Bytes shareV = detail::computeShareV(impl_->group, impl_->w0, y);
+    crypto::secure_wipe(y);
+
+    Bytes TT = detail::computeTranscript(impl_->ctx, impl_->group,
+                                         pA, shareV, shared.Z, shared.V, impl_->w0);
+    auto ks = detail::computeKeySchedule(impl_->ctx.hash, TT);
+    crypto::secure_wipe(TT);
+
+    impl_->confirmV         = detail::computeConfirmation(impl_->ctx.hash, ks.K_confirmV, pA);
+    impl_->expectedConfirmP = detail::computeConfirmation(impl_->ctx.hash, ks.K_confirmP, shareV);
+    impl_->sharedKey        = ks.K_shared;
+    detail::wipe(ks);
+
+    impl_->state = Impl::State::ShareSent;
+    return shareV;
+}
+
+Bytes Verifier::getConfirmation() const {
+    if (impl_->state != Impl::State::ShareSent && impl_->state != Impl::State::Confirmed)
+        throw std::logic_error("Verifier confirmation is only available after processShare()");
+    return impl_->confirmV;
+}
+
+bool Verifier::processConfirmation(const Bytes& confirmP) {
+    if (impl_->state != Impl::State::ShareSent)
+        throw std::logic_error("Verifier::processConfirmation() requires processShare() and may only be called once");
+
+    if (!crypto::constant_time_equal(impl_->expectedConfirmP, confirmP)) {
+        crypto::secure_wipe(impl_->sharedKey);
+        impl_->sharedKey.clear();
+        impl_->state = Impl::State::Failed;
+        return false;
+    }
+    impl_->state = Impl::State::Confirmed;
+    return true;
+}
+
+Bytes Verifier::getSharedKey() const {
+    if (impl_->state != Impl::State::Confirmed)
+        throw std::logic_error("Shared key is only available after the prover has been authenticated");
+    return impl_->sharedKey;
 }
 
 } // namespace spake2plus
